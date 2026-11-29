@@ -837,8 +837,20 @@ def test_windows_staged_output_does_not_require_listing_ancestors(tmp_path):
     sid = "*" + next(csv.reader(user.splitlines()))[1]
     subprocess.run(["icacls", str(ancestor), "/deny", f"{sid}:(RD)"], check=True)
     try:
-        with pytest.raises(PermissionError):
-            list(ancestor.iterdir())
+        windows, kernel, _ = output_module._windows_api()
+        handle = kernel.CreateFileW(
+            str(ancestor),
+            output_module.FILE_LIST_DIRECTORY,
+            output_module.FILE_SHARE_READ | output_module.FILE_SHARE_WRITE,
+            None,
+            output_module.OPEN_EXISTING,
+            output_module.FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        if handle != output_module.INVALID_HANDLE_VALUE:
+            kernel.CloseHandle(handle)
+            pytest.fail("Ancestor ACL still permits FILE_LIST_DIRECTORY")
+        assert windows.get_last_error() == 5
         output = leaf / "report.docx"
         with staged_docx_output(output) as stage:
             stage.write_bytes(b"document")
