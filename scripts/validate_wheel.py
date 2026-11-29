@@ -356,19 +356,12 @@ def _preflight_zip(path: Path, stream: BinaryIO | None = None) -> None:
         raise DistributionError(
             f"Unable to preflight wheel ZIP {path}: {error}"
         ) from error
-    eocd_position = None
-    search_end = len(tail)
-    while True:
-        index = tail.rfind(b"PK\x05\x06", 0, search_end)
-        if index < 0:
-            break
-        if index + 22 <= len(tail):
-            comment_length = struct.unpack_from("<H", tail, index + 20)[0]
-            if index + 22 + comment_length == len(tail):
-                eocd_position = index
-                break
-        search_end = index
-    if eocd_position is None:
+    # Match ZipFile's no-comment fast path and comment search. Falling back to
+    # an earlier record when the selected one is invalid would check different data.
+    eocd_position = len(tail) - 22
+    if tail[eocd_position : eocd_position + 4] != b"PK\x05\x06" or tail[-2:] != b"\0\0":
+        eocd_position = tail.rfind(b"PK\x05\x06", max(0, len(tail) - 22 - 65535))
+    if eocd_position < 0 or eocd_position + 22 > len(tail):
         raise DistributionError("Wheel ZIP is missing a valid EOCD record")
     try:
         (

@@ -467,11 +467,13 @@ def test_wheel_accepts_exact_archive_resource_limits(validator, tmp_path, monkey
     assert validator.validate_wheel(wheel, VERSION).version == VERSION
 
 
-def test_zip_preflight_accepts_standard_eocd(validator, tmp_path):
-    path = tmp_path / "empty.whl"
-    path.write_bytes(zip_eocd())
+@pytest.mark.parametrize("comment", [b"", b"wheel comment", b"x" * 65535])
+def test_zip_preflight_accepts_standard_eocd(validator, tmp_path, comment):
+    path = write_wheel(tmp_path)
+    with zipfile.ZipFile(path, "a") as wheel:
+        wheel.comment = comment
 
-    validator._preflight_zip(path)
+    assert validator.validate_wheel(path, VERSION).version == VERSION
 
 
 def test_zip_preflight_enforces_entry_count(validator, tmp_path, monkeypatch):
