@@ -1408,22 +1408,46 @@ def test_section_number_style_is_verified_without_number_sections(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "arguments", [["-N"], ["--number-sections=true"], ["--number-offset", "2"]]
+    ("arguments", "numbered"),
+    [
+        (["-N"], True),
+        (["-Ntrue"], True),
+        (["-NTrUe"], True),
+        (["--number-sections"], True),
+        (["--number-sections=true"], True),
+        (["--number-sections=TrUe"], True),
+        (["--number-offset", "2"], True),
+        (["--number-offset=2"], True),
+        (["-N", "-Nfalse"], False),
+        (["-Ntrue", "-NFaLsE"], False),
+        (["-N", "--number-sections=false"], False),
+        (["-N", "--number-sections=FaLsE"], False),
+    ],
 )
-def test_pandoc_numbering_switches_are_verified(tmp_path, arguments):
+def test_pandoc_numbering_switches_are_verified(tmp_path, arguments, numbered):
     source = tmp_path / "input.md"
     source.write_text("# Heading\n", encoding="utf-8")
     output = MarkdownToDocxConverter().convert(source, extra_args=arguments)
     root = parts(output)["word/document.xml"]
-    assert root.xpath("//w:r[w:rPr/w:rStyle[@w:val='SectionNumber']]", namespaces=NS)
+    assert (
+        bool(root.xpath("//w:r[w:rPr/w:rStyle[@w:val='SectionNumber']]", namespaces=NS))
+        is numbered
+    )
 
 
-def test_explicit_pandoc_toc_disable_overrides_converter_flag(tmp_path):
+@pytest.mark.parametrize(
+    "disable",
+    [
+        "--toc=false",
+        "--toc=FaLsE",
+        "--table-of-contents=false",
+        "--table-of-contents=FaLsE",
+    ],
+)
+def test_explicit_pandoc_toc_disable_overrides_converter_flag(tmp_path, disable):
     source = tmp_path / "input.md"
     source.write_text("# Heading\n", encoding="utf-8")
-    output = MarkdownToDocxConverter().convert(
-        source, toc=True, extra_args=["--table-of-contents=false"]
-    )
+    output = MarkdownToDocxConverter().convert(source, toc=True, extra_args=[disable])
     root = parts(output)["word/document.xml"]
     assert not root.xpath("//w:pStyle[@w:val='TOCHeading']", namespaces=NS)
 
@@ -1642,7 +1666,18 @@ def test_verify_output_rejects_structural_text_corruption(
     assert output.read_bytes() == b"original"
 
 
-@pytest.mark.parametrize("mode", ["metadata", "--toc", "--table-of-contents=true"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "metadata",
+        "quoted",
+        "--toc",
+        "--toc=TrUe",
+        "--table-of-contents",
+        "--table-of-contents=true",
+        "--table-of-contents=TrUe",
+    ],
+)
 @pytest.mark.parametrize("corruption", ["split", "merge"])
 def test_effective_toc_title_is_modeled_and_verified(
     tmp_path, monkeypatch, mode, corruption
@@ -1650,7 +1685,7 @@ def test_effective_toc_title_is_modeled_and_verified(
     from markdown2docx.multilingual import MultilingualDocument
 
     source = tmp_path / "input.md"
-    metadata = "toc: true\n" if mode == "metadata" else ""
+    metadata = {"metadata": "toc: true\n", "quoted": 'toc: "true"\n'}.get(mode, "")
     source.write_text(
         f"---\n{metadata}toc-title: Long Contents\n---\n\n# Heading\n\nBody\n",
         encoding="utf-8",
@@ -1701,10 +1736,22 @@ def test_effective_toc_title_is_modeled_and_verified(
             source,
             output,
             toc=False,
-            extra_args=None if mode == "metadata" else [mode],
+            extra_args=None if metadata else [mode],
         )
     assert output.read_bytes() == b"original"
     assert seen_toc == [True]
+
+
+@pytest.mark.parametrize("value", ["false", '""'])
+def test_false_toc_metadata_does_not_emit_custom_title(tmp_path, value):
+    source = tmp_path / "input.md"
+    source.write_text(
+        f"---\ntoc: {value}\ntoc-title: Custom Contents\n---\n\n# Heading\n",
+        encoding="utf-8",
+    )
+    output = MarkdownToDocxConverter().convert(source, toc=False)
+    root = parts(output)["word/document.xml"]
+    assert not root.xpath("//w:pStyle[@w:val='TOCHeading']", namespaces=NS)
 
 
 def test_custom_toc_title_uses_the_font_assigned_to_its_script(tmp_path):
@@ -1753,7 +1800,8 @@ def test_table_caption_position_controls_expected_marker_order(tmp_path, positio
     config.pandoc.reader_format = "markdown"
     source = tmp_path / f"table-{position}.md"
     source.write_text(
-        "| a |\n|---|\n| b |\n\n: My *caption*\n\nAfter.\n",
+        "| a |\n|---|\n| b |\n\n: My *caption*[^caption]\n\n"
+        "[^caption]: Caption note.\n\n[^after]: After note.\n\n[^after] After.\n",
         encoding="utf-8",
     )
     output = tmp_path / f"table-{position}.docx"
@@ -2013,35 +2061,42 @@ def test_verify_output_uses_original_font_context_across_text_nodes(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("remove_break", [False, True])
-def test_verify_output_checks_break_only_paragraphs(
-    tmp_path, monkeypatch, remove_break
-):
+@pytest.mark.parametrize("corruption", [None, "remove", "move"])
+def test_verify_output_checks_break_only_paragraphs(tmp_path, monkeypatch, corruption):
     from markdown2docx.multilingual import MultilingualDocument
 
-    document = MultilingualDocument(
-        {"meta": {}, "blocks": [{"t": "LineBlock", "c": [[], []]}]},
-        FontResolver(),
-        lang="en",
-    )
-    document.annotate()
-    path = generated_docx(tmp_path, "<w:r><w:br/></w:r>")
-    if remove_break:
-        verify = document._verify_output
+    config = MarkdownToDocxConfig()
+    config.pandoc.reader_format = "markdown"
+    source = tmp_path / "input.md"
+    source.write_text("Before.\n\n| \n| \n\nAfter.\n", encoding="utf-8")
+    converter = MarkdownToDocxConverter(config=config)
+    if corruption:
+        verify = MultilingualDocument._verify_output
 
-        def remove_break_then_verify(candidate):
+        def corrupt_break_then_verify(self, candidate):
             def mutate(root):
                 line_break = next(root.iter(W + "br"))
-                line_break.getparent().remove(line_break)
+                if corruption == "remove":
+                    line_break.getparent().remove(line_break)
+                else:
+                    paragraph = next(line_break.iterancestors(W + "p"))
+                    after = next(
+                        p for p in root.iter(W + "p") if paragraph_text(p) == "After."
+                    )
+                    after.addnext(paragraph)
 
             rewrite_docx(candidate, {"word/document.xml": mutate})
-            verify(candidate)
+            verify(self, candidate)
 
-        monkeypatch.setattr(document, "_verify_output", remove_break_then_verify)
+        monkeypatch.setattr(
+            MultilingualDocument, "_verify_output", corrupt_break_then_verify
+        )
         with pytest.raises(ValidationError, match="break-only paragraph"):
-            document.apply(path)
+            converter.convert(source)
     else:
-        assert document.apply(path)["text_integrity"] == "passed"
+        assert (
+            converter.convert_with_report(source).checks["text_integrity"] == "passed"
+        )
 
 
 @pytest.mark.parametrize(

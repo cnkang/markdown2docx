@@ -545,8 +545,11 @@ class MultilingualDocument:
                 continue
             caption = set(table.caption)
             order[:] = [name for name in order if name not in caption]
-            following = names[table.end_index] if table.end_index < len(names) else None
-            index = order.index(following) if following in order else len(order)
+            same_story = set(order)
+            following = next(
+                (name for name in names[table.end_index :] if name in same_story), None
+            )
+            index = order.index(following) if following is not None else len(order)
             order[index:index] = table.caption
 
     def _context_key(self, lang: str | None, context: str) -> tuple[str, bool]:
@@ -950,7 +953,12 @@ class MultilingualDocument:
                     structure,
                     story,
                 )
-            caption_markers = list(self.runs)[before_caption:after_caption]
+            caption_markers = [
+                name
+                for name in list(self.runs)[before_caption:after_caption]
+                if (caption_structure := self.runs[name].structure) is not None
+                and caption_structure.story == story
+            ]
             if caption_markers:
                 self._table_orders.append(
                     TableRunOrder(story, caption_markers, len(self.runs))
@@ -1584,32 +1592,60 @@ class MultilingualDocument:
                     f"{name}: paragraph {paragraph_index} text structure mismatch: "
                     f"expected {_events_repr(expected.events)}, actual {_events_repr(actual_events)}"
                 )
-        expected_code = [item for item in expected_structures if item.code]
-        break_only = [
-            item.events
+        code_matches = _match_code_structures(
+            [item for item in expected_structures if item.code],
+            _code_candidates(root, self._code_bookmarks()),
+        )
+        if any(
+            item.events and all(event is None for event in item.events)
             for item in expected_structures
             if not item.code
-            and item.events
-            and all(event is None for event in item.events)
-        ]
-        if break_only:
-            marked_paragraphs = {_nearest_paragraph(run) for run in actual_runs}
-            break_paragraph_events = (
-                _paragraph_events(paragraph)
-                for paragraph in paragraphs
-                if paragraph not in marked_paragraphs
+        ):
+            anchors = {
+                id(spec.structure): paragraph_indices[paragraph]
+                for spec, run in zip(expected_runs, actual_runs, strict=False)
+                if spec.structure is not None
+                and (paragraph := _nearest_paragraph(run)) in paragraph_indices
+            }
+            anchors.update(
+                (id(item), paragraph_indices[paragraph])
+                for item, paragraph, _ in code_matches
+                if paragraph is not None
             )
-            for expected_events in break_only:
-                if not any(
-                    events == expected_events for events in break_paragraph_events
+            marked = {_nearest_paragraph(run) for run in actual_runs}
+            # Walk backwards so each break is bounded by the next source anchor.
+            # The previous anchor is checked when the walk reaches it.
+            position = len(paragraphs)
+            matched_break = False
+            for item in reversed(expected_structures):
+                anchor = anchors.get(id(item))
+                if anchor is not None:
+                    if matched_break and anchor >= position:
+                        failures.append(
+                            f"{name}: break-only paragraph text structure mismatch"
+                        )
+                        break
+                    position = anchor
+                    matched_break = False
+                elif (
+                    not item.code
+                    and item.events
+                    and all(event is None for event in item.events)
                 ):
-                    failures.append(
-                        f"{name}: break-only paragraph text structure mismatch"
-                    )
-                    break
-        code_matches = _match_code_structures(
-            expected_code, _code_candidates(root, self._code_bookmarks())
-        )
+                    while position > 0:
+                        position -= 1
+                        paragraph = paragraphs[position]
+                        if (
+                            paragraph not in marked
+                            and _paragraph_events(paragraph) == item.events
+                        ):
+                            matched_break = True
+                            break
+                    else:
+                        failures.append(
+                            f"{name}: break-only paragraph text structure mismatch"
+                        )
+                        break
         previous_paragraph = -1
         for code_index, (expected, paragraph, _) in enumerate(code_matches):
             if paragraph is None:

@@ -79,12 +79,19 @@ def _writer_flags(arguments: Sequence[str]) -> tuple[bool, bool]:
     toc = number_sections = False
     for argument in arguments:
         name, separator, value = argument.partition("=")
+        enabled = not separator or value.lower() == "true"
         if name in {"--toc", "--table-of-contents"}:
-            toc = not separator or value == "true"
+            toc = enabled
         elif name == "--number-sections":
-            number_sections = not separator or value == "true"
-        elif name in {"-N", "--number-offset"}:
+            number_sections = enabled
+        elif name == "--number-offset":
             number_sections = True
+        elif argument.startswith("-N") and argument[2:].lower() in {
+            "",
+            "true",
+            "false",
+        }:
+            number_sections = argument[2:].lower() != "false"
     return toc, number_sections
 
 
@@ -421,8 +428,11 @@ class MarkdownToDocxConverter:
         writer_toc, number_sections = _writer_flags(args)
         effective_toc = writer_toc or (
             isinstance(toc_metadata, dict)
-            and toc_metadata.get("t") == "MetaBool"
-            and bool(toc_metadata.get("c"))
+            and (
+                toc_metadata.get("c") is True
+                if toc_metadata.get("t") == "MetaBool"
+                else bool(meta_string("toc"))
+            )
         )
         document = MultilingualDocument(
             ast,
