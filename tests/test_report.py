@@ -232,6 +232,7 @@ def test_preview_rolls_back_generation_if_published_path_recovery_fails(
     report = render_preview(tmp_path / "input.docx", output, resolver())
 
     assert report["status"] == "failed"
+    assert report["reason"] == "Cannot recover published path"
     assert list(output.iterdir()) == [previous]
 
 
