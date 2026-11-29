@@ -824,11 +824,15 @@ def test_converters_forward_fixed_untrusted_policy(tmp_path, entry):
 
 
 @pytest.mark.parametrize("option", ["offline", "resources_offline", "restricted"])
-def test_cli_untrusted_rejects_explicit_policy_disable(capsys, option):
-    with patch.object(MarkdownToDocxConverter, "_validate_pandoc", return_value=None):
+def test_cli_untrusted_rejects_explicit_policy_disable(capsys, tmp_path, option):
+    output = tmp_path / "output.docx"
+    with (
+        patch.object(MarkdownToDocxConverter, "_validate_pandoc", return_value=None),
+        patch.object(MarkdownToDocxConverter, "convert_with_report") as convert,
+    ):
         result = handle_conversion(
             "input.md",
-            "output.docx",
+            str(output),
             None,
             None,
             None,
@@ -840,7 +844,11 @@ def test_cli_untrusted_rejects_explicit_policy_disable(capsys, option):
         )
 
     assert result == 1
-    assert f"{option}=False" in capsys.readouterr().out
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["code"] == "INVALID_ARGUMENT"
+    assert f"{option}=False" in error["message"]
+    convert.assert_not_called()
+    assert not output.exists()
 
 
 def test_cli_parser_accepts_untrusted_alongside_negative_policy_flags():
