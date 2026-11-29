@@ -11,7 +11,7 @@ import stat
 import sys
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, cast
 
@@ -602,13 +602,20 @@ def _open_parent(path: Path, *, create: bool = True) -> int:
         raise
 
 
-def _check_destination(name: str, descriptor: int, overwrite: bool) -> None:
+def _check_destination(
+    name: str,
+    descriptor: int,
+    overwrite: bool,
+    validate_identity: Callable[[os.stat_result], None] | None = None,
+) -> None:
     try:
         entry = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
     except FileNotFoundError:
         return
     if stat.S_ISLNK(entry.st_mode):
         raise OSError("Refusing to publish DOCX through symlink output path")
+    if validate_identity is not None:
+        validate_identity(entry)
     if not overwrite:
         raise FileExistsError(f"Output file already exists: {name}")
     if not stat.S_ISREG(entry.st_mode):
@@ -626,7 +633,11 @@ def _fdopen_owned(descriptor: int, mode: Literal["rb", "wb"]) -> BinaryIO:
 
 
 def _publish(
-    source: PinnedDirectory, destination: Path, parent: int, overwrite: bool
+    source: PinnedDirectory,
+    destination: Path,
+    parent: int,
+    overwrite: bool,
+    validate_identity: Callable[[os.stat_result], None] | None = None,
 ) -> None:
     """Copy privately on the destination filesystem, then atomically publish."""
     staging_name = f".markdown2docx-{uuid.uuid4().hex}"
@@ -653,7 +664,7 @@ def _publish(
             ) as target,
         ):
             shutil.copyfileobj(original, target)
-        _check_destination(destination.name, parent, overwrite)
+        _check_destination(destination.name, parent, overwrite, validate_identity)
         if overwrite:
             # rename replaces a raced-in link itself, never its target.
             os.rename(
@@ -852,21 +863,28 @@ def secure_temporary_directory(
 
 
 @contextlib.contextmanager
-def staged_docx_output(destination: Path, *, overwrite: bool = True) -> Iterator[Path]:
+def staged_docx_output(
+    destination: Path,
+    *,
+    overwrite: bool = True,
+    validate_identity: Callable[[os.stat_result], None] | None = None,
+) -> Iterator[Path]:
     """Yield a private writer path and safely publish it after successful use."""
     if os.name == "nt":
-        with _windows_output(destination, overwrite=overwrite) as source:
+        with _windows_output(
+            destination, overwrite=overwrite, validate_identity=validate_identity
+        ) as source:
             yield source
         return
     parent = _open_parent(destination.parent)
     try:
-        _check_destination(destination.name, parent, overwrite)
+        _check_destination(destination.name, parent, overwrite, validate_identity)
         with secure_temporary_directory(prefix="markdown2docx-") as workspace:
             source = workspace.path / "document.docx"
             workspace.assert_pinned()
             yield source
             workspace.assert_pinned()
-            _publish(workspace, destination, parent, overwrite)
+            _publish(workspace, destination, parent, overwrite, validate_identity)
     finally:
         os.close(parent)
 
@@ -876,7 +894,7 @@ def _open_windows_directory_handle(path: Path) -> int:
     windows, kernel, _ = _windows_api()
     handle = kernel.CreateFileW(
         str(path),
-        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+        FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         None,
         OPEN_EXISTING,
@@ -930,18 +948,33 @@ def _windows_directory_pin(path: Path, *, create: bool = True) -> Iterator[None]
 
 
 @contextlib.contextmanager
-def _windows_output(destination: Path, *, overwrite: bool) -> Iterator[Path]:
+def _windows_output(
+    destination: Path,
+    *,
+    overwrite: bool,
+    validate_identity: Callable[[os.stat_result], None] | None = None,
+) -> Iterator[Path]:
     """Pin Windows directory handles without delete sharing; reject reparse points.
 
     Omitting FILE_SHARE_DELETE prevents ancestors from being renamed/replaced
     while path-based writing and publication are in progress.
     """
     absolute = destination.absolute()
-    with _windows_directory_pin(absolute.parent):
-        if absolute.is_symlink():
+
+    def check_destination() -> None:
+        try:
+            entry = absolute.lstat()
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(entry.st_mode):
             raise OSError("Refusing symlink output path")
-        if absolute.exists() and (not overwrite or not absolute.is_file()):
+        if validate_identity is not None:
+            validate_identity(entry)
+        if not overwrite or not stat.S_ISREG(entry.st_mode):
             raise FileExistsError(f"Output file already exists: {absolute}")
+
+    with _windows_directory_pin(absolute.parent):
+        check_destination()
         with tempfile.TemporaryDirectory(
             prefix=".markdown2docx-", dir=absolute.parent
         ) as temporary:
@@ -949,8 +982,7 @@ def _windows_output(destination: Path, *, overwrite: bool) -> Iterator[Path]:
             try:
                 source = Path(temporary) / "document.docx"
                 yield source
-                if absolute.is_symlink():
-                    raise OSError("Refusing symlink output path")
+                check_destination()
                 if overwrite:
                     os.replace(source, absolute)
                 else:

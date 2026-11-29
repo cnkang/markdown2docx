@@ -13,7 +13,11 @@ import pytest
 from lxml import etree
 
 from markdown2docx import MarkdownToDocxConfig, MarkdownToDocxConverter
-from markdown2docx.exceptions import ConfigurationError, ValidationError
+from markdown2docx.exceptions import (
+    ConfigurationError,
+    ConversionError,
+    ValidationError,
+)
 from markdown2docx.fonts import FontResolver
 from markdown2docx.multilingual import NS, W, fragments
 
@@ -1754,6 +1758,27 @@ def test_false_toc_metadata_does_not_emit_custom_title(tmp_path, value):
     assert not root.xpath("//w:pStyle[@w:val='TOCHeading']", namespaces=NS)
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--metadata", "toc=true"],
+        ["--metadata=toc:true"],
+        ["-Mtoc=true"],
+        ["-sM", "toc:true"],
+        ["-M", "toc-title=Override"],
+        ["--metadata-file=options.yml"],
+    ],
+)
+def test_cli_toc_metadata_overrides_are_rejected(tmp_path, arguments):
+    source = tmp_path / "input.md"
+    source.write_text(
+        "---\ntoc-title: Custom Contents\n---\n\n# Heading\n", encoding="utf-8"
+    )
+    with pytest.raises(ConversionError, match="Markdown document"):
+        MarkdownToDocxConverter().convert(source, extra_args=arguments)
+    assert not source.with_suffix(".docx").exists()
+
+
 def test_custom_toc_title_uses_the_font_assigned_to_its_script(tmp_path):
     source = tmp_path / "input.md"
     source.write_text(
@@ -1825,6 +1850,48 @@ def test_table_caption_position_controls_expected_marker_order(tmp_path, positio
         assert caption < cell
     else:
         assert cell < caption
+
+
+@pytest.mark.parametrize("position", ["above", "below"])
+@pytest.mark.parametrize("move_break", [False, True])
+def test_table_cell_break_respects_caption_position(
+    tmp_path, monkeypatch, position, move_break
+):
+    from markdown2docx.multilingual import MultilingualDocument
+
+    config = MarkdownToDocxConfig()
+    config.pandoc.reader_format = "markdown"
+    source = tmp_path / "table.md"
+    source.write_text(
+        "+-------+\n| Head. |\n+=======+\n| |     |\n| |     |\n+-------+\n\n: Caption\n\nAfter.\n",
+        encoding="utf-8",
+    )
+    converter = MarkdownToDocxConverter(config=config)
+    args = [f"--table-caption-position={position}"]
+    if not move_break:
+        assert (
+            converter.convert_with_report(source, extra_args=args).checks[
+                "text_integrity"
+            ]
+            == "passed"
+        )
+        return
+
+    verify = MultilingualDocument._verify_output
+
+    def move_then_verify(self, candidate):
+        def move(root):
+            line_break = root.xpath("//w:tc//w:br", namespaces=NS)[0]
+            paragraph = next(line_break.iterancestors(W + "p"))
+            after = next(p for p in root.iter(W + "p") if paragraph_text(p) == "After.")
+            after.addnext(paragraph)
+
+        rewrite_docx(candidate, {"word/document.xml": move})
+        verify(self, candidate)
+
+    monkeypatch.setattr(MultilingualDocument, "_verify_output", move_then_verify)
+    with pytest.raises(ValidationError, match="break-only paragraph"):
+        converter.convert(source, extra_args=args)
 
 
 @pytest.mark.parametrize("position", ["above", "below"])

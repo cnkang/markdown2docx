@@ -931,6 +931,7 @@ class MultilingualDocument:
             # Pandoc can serialize the caption below the table. Record caption
             # runs separately so expected marker order can follow the writer.
             before_caption = len(self.runs)
+            caption_start = len(self._structures)
             content[1] = self._walk(
                 content[1],
                 lang,
@@ -942,6 +943,7 @@ class MultilingualDocument:
                 story,
             )
             after_caption = len(self.runs)
+            caption_end = len(self._structures)
             for index in range(2, len(content)):
                 content[index] = self._walk(
                     content[index],
@@ -953,6 +955,23 @@ class MultilingualDocument:
                     structure,
                     story,
                 )
+            if self.table_caption_position == "below" and caption_start < caption_end:
+                positions = [
+                    index
+                    for index in range(caption_start, len(self._structures))
+                    if self._structures[index].story == story
+                ]
+                writer_order = [
+                    self._structures[index]
+                    for index in positions
+                    if index >= caption_end
+                ] + [
+                    self._structures[index]
+                    for index in positions
+                    if index < caption_end
+                ]
+                for index, item in zip(positions, writer_order, strict=True):
+                    self._structures[index] = item
             caption_markers = [
                 name
                 for name in list(self.runs)[before_caption:after_caption]

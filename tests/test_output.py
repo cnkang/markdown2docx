@@ -1,7 +1,7 @@
 """Regression coverage for output namespace attacks and atomic publication."""
 
+import csv
 import ctypes
-import ntpath
 import os
 import shutil
 import subprocess
@@ -829,6 +829,25 @@ def test_windows_staged_output_pins_parent_directory(tmp_path):
 
 
 @windows_only
+def test_windows_staged_output_does_not_require_listing_ancestors(tmp_path):
+    ancestor = tmp_path / "not-listable"
+    leaf = ancestor / "writable"
+    leaf.mkdir(parents=True)
+    user = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True)
+    sid = "*" + next(csv.reader(user.splitlines()))[1]
+    subprocess.run(["icacls", str(ancestor), "/deny", f"{sid}:(RD)"], check=True)
+    try:
+        with pytest.raises(PermissionError):
+            list(ancestor.iterdir())
+        output = leaf / "report.docx"
+        with staged_docx_output(output) as stage:
+            stage.write_bytes(b"document")
+        assert output.read_bytes() == b"document"
+    finally:
+        subprocess.run(["icacls", str(ancestor), "/remove:d", sid], check=True)
+
+
+@windows_only
 def test_windows_no_overwrite_preserves_existing_file(tmp_path):
     """Exclusive Windows publication must leave an existing document untouched."""
     output = tmp_path / "report.docx"
@@ -1061,16 +1080,14 @@ def test_convert_rejects_existing_hardlink_output_alias(
     assert output.read_bytes() == original
 
 
-@posix_only
-def test_convert_rejects_casefolded_input_output_alias(
-    collision_guards, tmp_path, monkeypatch
-):
-    """Simulate Windows normcase folding on a case-sensitive host."""
+def test_convert_rejects_casefolded_input_output_alias(collision_guards, tmp_path):
+    """Use an actual case-only alias where the filesystem supports it."""
     source = tmp_path / "input.docx"
     original = b"# Markdown input\n"
     source.write_bytes(original)
     output = tmp_path / "INPUT.DOCX"
-    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
+    if not output.exists() or not source.samefile(output):
+        pytest.skip("posix_only: test filesystem uses case-sensitive names")
 
     with pytest.raises(
         ConversionError, match="Input and output paths must be different"
@@ -1079,6 +1096,29 @@ def test_convert_rejects_casefolded_input_output_alias(
 
     _assert_no_conversion_side_effects(collision_guards)
     assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("protected_kind", ["input", "template"])
+def test_opened_output_parent_checks_protected_file_identity(tmp_path, protected_kind):
+    source = tmp_path / "input.md"
+    source.write_bytes(b"# Source")
+    reference = tmp_path / "reference.docx"
+    Document().save(str(reference))
+    converter = MarkdownToDocxConverter(
+        reference_doc=reference if protected_kind == "template" else None
+    )
+    protected = reference if protected_kind == "template" else source
+    destination = tmp_path / "result.docx"
+    destination.hardlink_to(protected)
+    original = protected.read_bytes()
+
+    def validate(entry):
+        converter._validate_output_identity(destination, str(source), entry)
+
+    with pytest.raises(ConversionError, match="must be different"):
+        with staged_docx_output(destination, validate_identity=validate):
+            pytest.fail("Writer staging started before checking file identity")
+    assert destination.read_bytes() == original
 
 
 @posix_only

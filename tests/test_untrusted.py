@@ -274,6 +274,15 @@ def test_conversion_rejects_document_root_change_after_validation(
     assert not output.exists()
 
 
+def test_text_only_restricted_conversion_does_not_pin_resource_root(tmp_path):
+    source = tmp_path / "input.md"
+    source.write_text("# Text only\n", encoding="utf-8")
+    with patch("markdown2docx.converter.pinned_resource_root") as pin:
+        output = untrusted_converter(tmp_path).convert_untrusted(source)
+    pin.assert_not_called()
+    assert output.is_file()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="posix_only: POSIX no-follow staging")
 def test_posix_staging_maps_deleted_resource_to_conversion_error(tmp_path):
     document = tmp_path / "document"
@@ -738,7 +747,7 @@ def test_windows_output_reuses_shared_attribute_contract(monkeypatch, tmp_path):
     assert destination.read_bytes() == b"document"
     assert calls
     assert all(
-        access == output.FILE_LIST_DIRECTORY | output.FILE_READ_ATTRIBUTES
+        access == output.FILE_TRAVERSE | output.FILE_READ_ATTRIBUTES
         for _, access, _, _, _ in calls
     )
     assert all(share == 0x3 for _, _, share, _, _ in calls)

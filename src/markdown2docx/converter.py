@@ -12,6 +12,7 @@ import copy
 import json
 import logging
 import os
+import re
 
 # controlled argv, shell=False
 import subprocess  # nosec B404
@@ -94,6 +95,31 @@ def _writer_flags(arguments: Sequence[str]) -> tuple[bool, bool]:
         }:
             number_sections = argument[2:].lower() != "false"
     return toc, number_sections
+
+
+def _validate_toc_metadata_arguments(arguments: Sequence[str]) -> None:
+    for index, argument in enumerate(arguments):
+        name, separator, value = argument.partition("=")
+        if name.startswith("--metadata-") and "--metadata-file".startswith(name):
+            raise ConversionError(
+                "",
+                "Set TOC metadata in the Markdown document instead of using --metadata-file",
+            )
+        if name == "--metadata" and separator:
+            metadata = value
+        elif argument == "--metadata":
+            metadata = arguments[index + 1] if index + 1 < len(arguments) else ""
+        elif short := re.fullmatch(r"-[sNpiC]*M(.*)", argument):
+            metadata = short[1] or (
+                arguments[index + 1] if index + 1 < len(arguments) else ""
+            )
+        else:
+            continue
+        key = metadata.split("=", 1)[0].split(":", 1)[0]
+        if key in {"toc", "toc-title"}:
+            raise ConversionError(
+                "", "Set toc and toc-title metadata in the Markdown document"
+            )
 
 
 @contextlib.contextmanager
@@ -376,17 +402,25 @@ class MarkdownToDocxConverter:
         annotated_start = perf_counter()
         resource_root = input_path.absolute().parent
         with contextlib.ExitStack() as conversion:
-            with (
-                pinned_resource_root(resource_root)
-                if restricted_mode
-                else contextlib.nullcontext()
-            ) as resource_descriptor:
+            with contextlib.ExitStack() as resources:
+                resource_descriptor = None
+                resource_pinned = False
+
+                def pin_root() -> int | None:
+                    nonlocal resource_descriptor, resource_pinned
+                    if not resource_pinned:
+                        resource_descriptor = resources.enter_context(
+                            pinned_resource_root(resource_root)
+                        )
+                        resource_pinned = True
+                    return resource_descriptor
+
                 validate_resources(
                     ast,
                     resource_root,
                     offline=resource_offline,
                     restricted=restricted_mode,
-                    root_descriptor=resource_descriptor,
+                    pin_root=pin_root,
                 )
                 metadata = ast.get("meta", {})
 
@@ -490,8 +524,14 @@ class MarkdownToDocxConverter:
                 )
                 args.extend(["--reference-doc", str(reference)])
             try:
+
+                def validate_identity(entry: os.stat_result) -> None:
+                    self._validate_output_identity(output_path, str(input_path), entry)
+
                 with staged_docx_output(
-                    output_path, overwrite=self.config.conversion.overwrite_existing
+                    output_path,
+                    overwrite=self.config.conversion.overwrite_existing,
+                    validate_identity=validate_identity,
                 ) as stage:
                     workspace.assert_pinned()
                     try:
@@ -636,11 +676,14 @@ class MarkdownToDocxConverter:
     def _same_file(first: Path, second: Path, input_file: str) -> bool:
         """Conservatively identify existing paths that refer to the same file."""
         try:
-            return os.path.samefile(first, second)
+            try:
+                return os.path.samefile(first, second)
+            except FileNotFoundError:
+                return os.path.samestat(
+                    os.stat(os.path.realpath(first)), os.stat(os.path.realpath(second))
+                )
         except FileNotFoundError:
-            # Preserve exact lexical aliases involving a missing component
-            # followed by '..', which publication can subsequently create.
-            return os.path.realpath(first) == os.path.realpath(second)
+            return False
         except OSError as exc:
             raise ConversionError(
                 input_file,
@@ -662,8 +705,17 @@ class MarkdownToDocxConverter:
                 f"Refusing to write through symlink output path: {output_path}",
             )
 
-        input_path = Path(input_file)
-        if self._same_file(output_path, input_path, input_file):
+        self._validate_output_identity(output_path, input_file)
+
+    def _validate_output_identity(
+        self, output_path: Path, input_file: str, entry: os.stat_result | None = None
+    ) -> None:
+        def matches(path: Path) -> bool:
+            if entry is None:
+                return self._same_file(output_path, path, input_file)
+            return os.path.samestat(entry, path.stat())
+
+        if matches(Path(input_file)):
             raise ConversionError(
                 input_file,
                 f"Input and output paths must be different: {output_path}",
@@ -671,7 +723,7 @@ class MarkdownToDocxConverter:
 
         if self.reference_doc is not None:
             reference_path = Path(self.reference_doc)
-            if self._same_file(output_path, reference_path, input_file):
+            if matches(reference_path):
                 raise ConversionError(
                     input_file,
                     f"Output path must be different from the reference template: {output_path}",
@@ -708,6 +760,7 @@ class MarkdownToDocxConverter:
 
         # Add any extra arguments provided by caller
         if extra_args:
+            _validate_toc_metadata_arguments(extra_args)
             reserved = {
                 "-f",
                 "--from",

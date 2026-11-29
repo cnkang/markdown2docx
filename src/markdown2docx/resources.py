@@ -4,7 +4,7 @@ import contextlib
 import errno
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Sequence
 from urllib.parse import unquote, urlparse
@@ -169,7 +169,7 @@ def validate_resources(
     *,
     offline: bool,
     restricted: bool,
-    root_descriptor: int | None = None,
+    pin_root: Callable[[], int | None] | None = None,
 ) -> None:
     """Check every image and raw node before asking Pandoc to read resources."""
     if isinstance(ast, list):
@@ -179,7 +179,7 @@ def validate_resources(
                 root,
                 offline=offline,
                 restricted=restricted,
-                root_descriptor=root_descriptor,
+                pin_root=pin_root,
             )
     elif isinstance(ast, dict):
         kind = ast.get("t")
@@ -202,14 +202,16 @@ def validate_resources(
                     else Path(unquote(parsed.path))
                 )
                 path = path if path.is_absolute() else root / path
-                ast["c"][2][0] = _validate_restricted_image(root, path, root_descriptor)
+                ast["c"][2][0] = _validate_restricted_image(
+                    root, path, pin_root() if pin_root is not None else None
+                )
         for value in ast.values():
             validate_resources(
                 value,
                 root,
                 offline=offline,
                 restricted=restricted,
-                root_descriptor=root_descriptor,
+                pin_root=pin_root,
             )
 
 
