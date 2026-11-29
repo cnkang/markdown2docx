@@ -542,7 +542,10 @@ def test_windows_workspace_creation_is_atomic_and_pinned(monkeypatch, tmp_path):
 
 
 @posix_only
-def test_windows_workspace_uses_atomic_ntcreatefile(monkeypatch, tmp_path):
+@pytest.mark.parametrize("failure_mode", [None, "descriptor", "no-acl"])
+def test_windows_workspace_uses_atomic_ntcreatefile(
+    monkeypatch, tmp_path, failure_mode
+):
     """The workspace handle must come from the same NtCreateFile that creates it."""
     parent = tmp_path / "parent"
     parent.mkdir()
@@ -569,11 +572,14 @@ def test_windows_workspace_uses_atomic_ntcreatefile(monkeypatch, tmp_path):
                 "root": attributes.contents.RootDirectory,
                 "name_length": attributes.contents.ObjectName.contents.Length,
                 "attributes": attributes.contents.Attributes,
+                "security": attributes.contents.SecurityDescriptor,
                 "share": share,
                 "disposition": disposition,
                 "options": options,
             }
         )
+        name = attributes.contents.ObjectName.contents.Buffer
+        (parent / name).mkdir()
         ctypes.cast(handle_out, ctypes.POINTER(ctypes.c_void_p))[0] = 0x1234
         return 0
 
@@ -585,21 +591,58 @@ def test_windows_workspace_uses_atomic_ntcreatefile(monkeypatch, tmp_path):
         get_osfhandle=lambda _descriptor: 0x5678,
         open_osfhandle=lambda _handle, _flags: 999,
     )
-    monkeypatch.setattr(output_module, "_windows_api", lambda: (None, Mock(), None))
+    kernel = Mock()
+
+    def volume_info(_handle, _name, _size, _serial, _length, flags, _fs, _fs_size):
+        if failure_mode != "no-acl":
+            ctypes.cast(flags, ctypes.POINTER(ctypes.c_uint32))[0] = (
+                output_module.FILE_PERSISTENT_ACLS
+            )
+        return True
+
+    kernel.GetVolumeInformationByHandleW.side_effect = volume_info
+    monkeypatch.setattr(output_module, "_windows_api", lambda: (None, kernel, None))
     monkeypatch.setattr(output_module, "_ntdll_api", lambda: ntdll)
+
+    @contextmanager
+    def workspace_security():
+        yield ctypes.c_void_p(0xABCD)
+
+    monkeypatch.setattr(
+        output_module, "_windows_workspace_security", workspace_security
+    )
     monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
 
     try:
-        path, descriptor = output_module._create_windows_directory(
-            parent_descriptor, parent, "md2docx-"
-        )
+        if failure_mode == "no-acl":
+            with pytest.raises(OSError, match="persistent ACLs"):
+                output_module._create_windows_directory(
+                    parent_descriptor, parent, "md2docx-"
+                )
+            ntdll.NtCreateFile.assert_not_called()
+            return
+        if failure_mode == "descriptor":
+            failure = OSError("descriptor setup failed")
+            fake_msvcrt.open_osfhandle = Mock(side_effect=failure)
+            with pytest.raises(OSError) as caught:
+                output_module._create_windows_directory(
+                    parent_descriptor, parent, "md2docx-"
+                )
+            assert caught.value is failure
+            assert not list(parent.iterdir())
+            assert kernel.CloseHandle.call_args.args[0].value == 0x1234
+        else:
+            path, descriptor = output_module._create_windows_directory(
+                parent_descriptor, parent, "md2docx-"
+            )
+            assert path.parent == parent
+            assert descriptor == 999
+            kernel.CloseHandle.assert_not_called()
     finally:
         os.close(parent_descriptor)
 
-    assert path.parent == parent
-    assert path.name.startswith("md2docx-")
-    assert descriptor == 999
     call = calls[0]
+    assert call["security"] == 0xABCD
     assert call["access"] & output_module.FILE_TRAVERSE
     assert call["share"] == (
         output_module.FILE_SHARE_READ | output_module.FILE_SHARE_WRITE
@@ -611,7 +654,7 @@ def test_windows_workspace_uses_atomic_ntcreatefile(monkeypatch, tmp_path):
     assert call["root"] == 0x5678
     assert call["attributes"] == output_module.OBJ_CASE_INSENSITIVE
     assert call["length"] == ctypes.sizeof(output_module.WindowsObjectAttributes)
-    assert call["name_length"] == (len(path.name)) * 2
+    assert call["name_length"] == (len("md2docx-") + 32) * 2
 
 
 @pytest.mark.parametrize("replace", [False, True])
@@ -858,6 +901,24 @@ def reference_docx(tmp_path):
     path = tmp_path / "reference.docx"
     Document().save(str(path))
     return path
+
+
+@pytest.mark.parametrize("protected_kind", ["input", "template"])
+def test_output_identity_is_case_sensitive_when_filesystem_is(tmp_path, protected_kind):
+    protected = tmp_path / "protected.docx"
+    protected.write_bytes(b"protected")
+    output = tmp_path / "PROTECTED.DOCX"
+    source = protected if protected_kind == "input" else tmp_path / "input.md"
+    source.write_bytes(b"# Markdown input")
+    converter = MarkdownToDocxConverter.__new__(MarkdownToDocxConverter)
+    converter.reference_doc = protected if protected_kind == "template" else None
+
+    if output.exists():
+        with pytest.raises(ConversionError, match="must be different"):
+            converter._validate_output_path(output, str(source))
+    else:
+        output.write_bytes(b"existing output")
+        converter._validate_output_path(output, str(source))
 
 
 @pytest.fixture

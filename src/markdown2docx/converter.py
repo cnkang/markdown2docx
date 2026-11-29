@@ -49,6 +49,7 @@ from .output import (
 )
 from .report import ConversionReport, render_preview
 from .resources import (
+    pinned_resource_root,
     stage_local_resources,
     validate_resources,
     validate_restricted_arguments,
@@ -373,89 +374,100 @@ class MarkdownToDocxConverter:
             ) from exc
         timings["parse"] = perf_counter() - started
         annotated_start = perf_counter()
-        validate_resources(
-            ast,
-            input_path.absolute().parent,
-            offline=resource_offline,
-            restricted=restricted_mode,
-        )
-        metadata = ast.get("meta", {})
-
-        def meta_string(key: str) -> str | None:
-            value = metadata.get(key)
-            if not value:
-                return None
-            if value["t"] == "MetaString":
-                return str(value["c"])
-            return text_of(value) or None
-
-        options = self.config.international
-        document_lang = (
-            lang if lang is not None else (meta_string("lang") or options.lang)
-        )
-        document_dir = (
-            direction
-            if direction is not None
-            else (meta_string("dir") or options.direction)
-        )
-        resolver = FontResolver(
-            offline=options.offline if offline is None else offline,
-            cache=Path(options.font_cache) if options.font_cache else None,
-        )
-        allow = (
-            options.allow_unverified_fonts
-            if allow_unverified_fonts is None
-            else allow_unverified_fonts
-        )
-        for family in {
-            self.config.template.body_font,
-            self.config.template.heading_font,
-            self.config.template.code_font,
-        }:
-            # Default code fonts are acquired only when needed by content.
-            if family != "Noto Sans Mono":
-                resolver.audit_family(family, allow_unverified=allow)
-        for role, family, default in (
-            ("sans", self.config.template.body_font, "Noto Sans"),
-            ("heading", self.config.template.heading_font, "Noto Sans"),
-            ("mono", self.config.template.code_font, "Noto Sans Mono"),
-        ):
-            if family != default:
-                resolver.aliases[role] = resolver.audit_family(
-                    family, allow_unverified=allow
+        resource_root = input_path.absolute().parent
+        with contextlib.ExitStack() as conversion:
+            with (
+                pinned_resource_root(resource_root)
+                if restricted_mode
+                else contextlib.nullcontext()
+            ) as resource_descriptor:
+                validate_resources(
+                    ast,
+                    resource_root,
+                    offline=resource_offline,
+                    restricted=restricted_mode,
+                    root_descriptor=resource_descriptor,
                 )
-        toc_metadata = metadata.get("toc")
-        writer_toc, number_sections = _writer_flags(args)
-        effective_toc = writer_toc or (
-            isinstance(toc_metadata, dict)
-            and (
-                toc_metadata.get("c") is True
-                if toc_metadata.get("t") == "MetaBool"
-                else bool(meta_string("toc"))
-            )
-        )
-        document = MultilingualDocument(
-            ast,
-            resolver,
-            lang=document_lang,
-            base_direction=document_dir,
-            number_sections=number_sections,
-            table_caption_position=_effective_table_caption_position(args),
-        )
-        document.code_size_pt = self.config.template.code_size_pt
-        document.limits = self.config.limits
-        annotated = document.annotate(toc=effective_toc)
-        timings["annotate_fonts"] = perf_counter() - annotated_start
-        with _conversion_workspace(input_path, output_path) as workspace:
-            root = workspace.path
-            if restricted_mode:
-                stage_local_resources(
-                    annotated,
-                    input_path.absolute().parent,
-                    root,
-                    max_bytes=self.config.limits.input_bytes,
-                    workspace=workspace,
+                metadata = ast.get("meta", {})
+
+                def meta_string(key: str) -> str | None:
+                    value = metadata.get(key)
+                    if not value:
+                        return None
+                    if value["t"] == "MetaString":
+                        return str(value["c"])
+                    return text_of(value) or None
+
+                options = self.config.international
+                document_lang = (
+                    lang if lang is not None else (meta_string("lang") or options.lang)
                 )
+                document_dir = (
+                    direction
+                    if direction is not None
+                    else (meta_string("dir") or options.direction)
+                )
+                resolver = FontResolver(
+                    offline=options.offline if offline is None else offline,
+                    cache=Path(options.font_cache) if options.font_cache else None,
+                )
+                allow = (
+                    options.allow_unverified_fonts
+                    if allow_unverified_fonts is None
+                    else allow_unverified_fonts
+                )
+                for family in {
+                    self.config.template.body_font,
+                    self.config.template.heading_font,
+                    self.config.template.code_font,
+                }:
+                    # Default code fonts are acquired only when needed by content.
+                    if family != "Noto Sans Mono":
+                        resolver.audit_family(family, allow_unverified=allow)
+                for role, family, default in (
+                    ("sans", self.config.template.body_font, "Noto Sans"),
+                    ("heading", self.config.template.heading_font, "Noto Sans"),
+                    ("mono", self.config.template.code_font, "Noto Sans Mono"),
+                ):
+                    if family != default:
+                        resolver.aliases[role] = resolver.audit_family(
+                            family, allow_unverified=allow
+                        )
+                toc_metadata = metadata.get("toc")
+                writer_toc, number_sections = _writer_flags(args)
+                effective_toc = writer_toc or (
+                    isinstance(toc_metadata, dict)
+                    and (
+                        toc_metadata.get("c") is True
+                        if toc_metadata.get("t") == "MetaBool"
+                        else bool(meta_string("toc"))
+                    )
+                )
+                document = MultilingualDocument(
+                    ast,
+                    resolver,
+                    lang=document_lang,
+                    base_direction=document_dir,
+                    number_sections=number_sections,
+                    table_caption_position=_effective_table_caption_position(args),
+                )
+                document.code_size_pt = self.config.template.code_size_pt
+                document.limits = self.config.limits
+                annotated = document.annotate(toc=effective_toc)
+                timings["annotate_fonts"] = perf_counter() - annotated_start
+                workspace = conversion.enter_context(
+                    _conversion_workspace(input_path, output_path)
+                )
+                root = workspace.path
+                if restricted_mode:
+                    stage_local_resources(
+                        annotated,
+                        resource_root,
+                        root,
+                        max_bytes=self.config.limits.input_bytes,
+                        workspace=workspace,
+                        root_descriptor=resource_descriptor,
+                    )
             ast_path = root / "input.json"
             workspace.write_bytes(
                 "input.json", json.dumps(annotated, ensure_ascii=False).encode("utf-8")
@@ -621,17 +633,14 @@ class MarkdownToDocxConverter:
             raise TemplateError(str(path), f"Invalid DOCX template: {exc}") from exc
 
     @staticmethod
-    def _normalize_path(path: Union[str, Path]) -> Path:
-        """Resolve a path before case-aware identity comparisons."""
-        return Path(os.path.normcase(os.path.realpath(path, strict=False)))
-
-    @staticmethod
     def _same_file(first: Path, second: Path, input_file: str) -> bool:
         """Conservatively identify existing paths that refer to the same file."""
         try:
             return os.path.samefile(first, second)
         except FileNotFoundError:
-            return False
+            # Preserve exact lexical aliases involving a missing component
+            # followed by '..', which publication can subsequently create.
+            return os.path.realpath(first) == os.path.realpath(second)
         except OSError as exc:
             raise ConversionError(
                 input_file,
@@ -654,10 +663,7 @@ class MarkdownToDocxConverter:
             )
 
         input_path = Path(input_file)
-        normalized_output = self._normalize_path(output_path)
-        if normalized_output == self._normalize_path(input_path) or self._same_file(
-            output_path, input_path, input_file
-        ):
+        if self._same_file(output_path, input_path, input_file):
             raise ConversionError(
                 input_file,
                 f"Input and output paths must be different: {output_path}",
@@ -665,9 +671,7 @@ class MarkdownToDocxConverter:
 
         if self.reference_doc is not None:
             reference_path = Path(self.reference_doc)
-            if normalized_output == self._normalize_path(
-                reference_path
-            ) or self._same_file(output_path, reference_path, input_file):
+            if self._same_file(output_path, reference_path, input_file):
                 raise ConversionError(
                     input_file,
                     f"Output path must be different from the reference template: {output_path}",

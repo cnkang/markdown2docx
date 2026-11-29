@@ -249,6 +249,32 @@ def test_symlink_escape_does_not_touch_external_canary(tmp_path):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="posix_only: POSIX no-follow staging")
+def test_conversion_rejects_document_root_change_after_validation(
+    tmp_path, monkeypatch
+):
+    document = tmp_path / "document"
+    document.mkdir()
+    source = document / "input.md"
+    source.write_text("![pixel](image.png)\n", encoding="utf-8")
+    (document / "image.png").write_bytes(PIXEL_PNG)
+    output = tmp_path / "output.docx"
+
+    def validate_then_move(*args, **kwargs):
+        validate_resources(*args, **kwargs)
+        document.rename(tmp_path / "moved")
+        document.mkdir()
+
+    monkeypatch.setattr(
+        markdown2docx.converter, "validate_resources", validate_then_move
+    )
+    with pytest.raises(
+        ConversionError, match="Document resource directory was replaced"
+    ):
+        untrusted_converter(document).convert_untrusted(source, output)
+    assert not output.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="posix_only: POSIX no-follow staging")
 def test_posix_staging_maps_deleted_resource_to_conversion_error(tmp_path):
     document = tmp_path / "document"
     document.mkdir()
@@ -711,7 +737,10 @@ def test_windows_output_reuses_shared_attribute_contract(monkeypatch, tmp_path):
 
     assert destination.read_bytes() == b"document"
     assert calls
-    assert all(access == output.FILE_READ_ATTRIBUTES for _, access, _, _, _ in calls)
+    assert all(
+        access == output.FILE_LIST_DIRECTORY | output.FILE_READ_ATTRIBUTES
+        for _, access, _, _, _ in calls
+    )
     assert all(share == 0x3 for _, _, share, _, _ in calls)
     assert all(creation == output.OPEN_EXISTING for _, _, _, creation, _ in calls)
     assert all(

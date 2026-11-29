@@ -1,8 +1,10 @@
 """Explicit boundaries for documents with external resources or filters."""
 
+import contextlib
 import errno
 import os
 import stat
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Sequence
 from urllib.parse import unquote, urlparse
@@ -37,7 +39,45 @@ def _lexical_paths(root: Path, path: Path) -> tuple[Path, Path]:
     return normalized_root, candidate
 
 
-def _open_restricted_parent(root: Path, candidate: Path) -> tuple[int, str]:
+@contextlib.contextmanager
+def pinned_resource_root(root: Path) -> Iterator[int | None]:
+    """Keep the validated document directory open through resource staging."""
+    from .output import _open_parent, _windows_directory_pin
+
+    if os.name == "nt":
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(_windows_directory_pin(root, create=False))
+            except OSError as exc:
+                raise ConversionError(
+                    "", "Unable to pin document resource directory"
+                ) from exc
+            yield None
+        return
+    try:
+        descriptor = _open_parent(root, create=False)
+    except OSError as exc:
+        raise ConversionError("", "Unable to pin document resource directory") from exc
+    try:
+        _assert_resource_root(root, descriptor)
+        yield descriptor
+        _assert_resource_root(root, descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _assert_resource_root(root: Path, descriptor: int) -> None:
+    try:
+        unchanged = os.path.samestat(root.stat(), os.fstat(descriptor))
+    except OSError as exc:
+        raise ConversionError("", "Document resource directory was replaced") from exc
+    if not unchanged:
+        raise ConversionError("", "Document resource directory was replaced")
+
+
+def _open_restricted_parent(
+    root: Path, candidate: Path, root_descriptor: int | None = None
+) -> tuple[int, str]:
     """Open the pinned document root, then candidate parents without following links."""
     from .output import _open_parent
 
@@ -48,7 +88,9 @@ def _open_restricted_parent(root: Path, candidate: Path) -> tuple[int, str]:
     descriptor: int | None = None
     succeeded = False
     try:
-        descriptor = _open_parent(root)
+        descriptor = (
+            _open_parent(root) if root_descriptor is None else os.dup(root_descriptor)
+        )
         for component in components[:-1]:
             try:
                 child = os.open(component, flags, dir_fd=descriptor)
@@ -77,7 +119,9 @@ def _open_restricted_parent(root: Path, candidate: Path) -> tuple[int, str]:
             os.close(descriptor)
 
 
-def _validate_restricted_image(root: Path, path: Path) -> str:
+def _validate_restricted_image(
+    root: Path, path: Path, root_descriptor: int | None = None
+) -> str:
     normalized_root, candidate = _lexical_paths(root, path)
     if os.path.normcase(os.fspath(candidate)) == os.path.normcase(
         os.fspath(normalized_root)
@@ -103,7 +147,9 @@ def _validate_restricted_image(root: Path, path: Path) -> str:
         return str(candidate)
     if not all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_DIRECTORY")):
         raise ConversionError("", "Secure resource validation is unavailable")
-    descriptor, name = _open_restricted_parent(normalized_root, candidate)
+    descriptor, name = _open_restricted_parent(
+        normalized_root, candidate, root_descriptor
+    )
     try:
         details = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
         if stat.S_ISLNK(details.st_mode):
@@ -118,12 +164,23 @@ def _validate_restricted_image(root: Path, path: Path) -> str:
 
 
 def validate_resources(
-    ast: Any, root: Path, *, offline: bool, restricted: bool
+    ast: Any,
+    root: Path,
+    *,
+    offline: bool,
+    restricted: bool,
+    root_descriptor: int | None = None,
 ) -> None:
     """Check every image and raw node before asking Pandoc to read resources."""
     if isinstance(ast, list):
         for item in ast:
-            validate_resources(item, root, offline=offline, restricted=restricted)
+            validate_resources(
+                item,
+                root,
+                offline=offline,
+                restricted=restricted,
+                root_descriptor=root_descriptor,
+            )
     elif isinstance(ast, dict):
         kind = ast.get("t")
         if restricted and kind in {"RawBlock", "RawInline"}:
@@ -145,9 +202,15 @@ def validate_resources(
                     else Path(unquote(parsed.path))
                 )
                 path = path if path.is_absolute() else root / path
-                ast["c"][2][0] = _validate_restricted_image(root, path)
+                ast["c"][2][0] = _validate_restricted_image(root, path, root_descriptor)
         for value in ast.values():
-            validate_resources(value, root, offline=offline, restricted=restricted)
+            validate_resources(
+                value,
+                root,
+                offline=offline,
+                restricted=restricted,
+                root_descriptor=root_descriptor,
+            )
 
 
 def validate_restricted_arguments(arguments: Sequence[str]) -> None:
@@ -177,21 +240,28 @@ def stage_local_resources(
     *,
     max_bytes: int,
     workspace: PinnedDirectory | None = None,
+    root_descriptor: int | None = None,
 ) -> None:
     """Copy already-validated images into a private conversion workspace."""
     import uuid
 
-    from .output import _open_parent
-
     if isinstance(ast, list):
         for item in ast:
             stage_local_resources(
-                item, root, destination, max_bytes=max_bytes, workspace=workspace
+                item,
+                root,
+                destination,
+                max_bytes=max_bytes,
+                workspace=workspace,
+                root_descriptor=root_descriptor,
             )
     elif isinstance(ast, dict):
         if ast.get("t") == "Image":
             source = Path(ast["c"][2][0])
             source = source if source.is_absolute() else root / source
+            resource_root, source = _lexical_paths(root, source)
+            if resource_root == source:
+                raise ConversionError("", "Image resource must be a regular file")
             path = destination / (uuid.uuid4().hex + source.suffix)
             if os.name == "nt":
                 from .output import open_windows_resource
@@ -213,9 +283,13 @@ def stage_local_resources(
                 posix_descriptor: int | None = None
                 parent: int | None = None
                 try:
-                    parent = _open_parent(source.parent)
+                    if root_descriptor is not None:
+                        _assert_resource_root(resource_root, root_descriptor)
+                    parent, name = _open_restricted_parent(
+                        resource_root, source, root_descriptor
+                    )
                     posix_descriptor = os.open(
-                        source.name,
+                        name,
                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                         dir_fd=parent,
                     )
@@ -265,5 +339,10 @@ def stage_local_resources(
             ast["c"][2][0] = str(path)
         for value in ast.values():
             stage_local_resources(
-                value, root, destination, max_bytes=max_bytes, workspace=workspace
+                value,
+                root,
+                destination,
+                max_bytes=max_bytes,
+                workspace=workspace,
+                root_descriptor=root_descriptor,
             )

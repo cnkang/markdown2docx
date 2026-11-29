@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, cast
 
+FILE_LIST_DIRECTORY = 0x1
 FILE_READ_ATTRIBUTES = 0x80
 FILE_TRAVERSE = 0x20
 SYNCHRONIZE = 0x100000
@@ -33,6 +34,7 @@ FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 FILE_ATTRIBUTE_DIRECTORY = 0x10
 FILE_ATTRIBUTE_TAG_INFO = 9
 FILE_TYPE_DISK = 1
+FILE_PERSISTENT_ACLS = 0x8
 OBJ_CASE_INSENSITIVE = 0x40
 STATUS_OBJECT_NAME_COLLISION = 0xC0000035
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -390,15 +392,83 @@ def open_windows_writable(path: Path, *, replace: bool) -> int:
     return _open_windows_resource(path, directory=False, write=True, replace=replace)
 
 
+@contextlib.contextmanager
+def _windows_workspace_security() -> Iterator[ctypes.c_void_p]:
+    """Give the effective Windows user private access from directory creation."""
+    windows, kernel, _ = _windows_api()
+    advapi = windows.WinDLL("advapi32", use_last_error=True)
+    pointer = ctypes.c_void_p
+    dword = ctypes.c_uint32
+    kernel.LocalFree.argtypes = [pointer]
+    kernel.LocalFree.restype = pointer
+    advapi.GetTokenInformation.argtypes = [
+        pointer,
+        ctypes.c_int,
+        pointer,
+        dword,
+        ctypes.POINTER(dword),
+    ]
+    advapi.ConvertSidToStringSidW.argtypes = [pointer, ctypes.POINTER(ctypes.c_wchar_p)]
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p,
+        dword,
+        ctypes.POINTER(pointer),
+        ctypes.POINTER(dword),
+    ]
+    # GetCurrentThreadEffectiveToken's pseudo-handle includes TOKEN_QUERY.
+    token = pointer(-6)
+    size = dword()
+    advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+    user = ctypes.create_string_buffer(size.value)
+    if not advapi.GetTokenInformation(token, 1, user, size, ctypes.byref(size)):
+        raise windows.WinError(windows.get_last_error())
+    sid = ctypes.c_wchar_p()
+    if not advapi.ConvertSidToStringSidW(pointer.from_buffer(user), ctypes.byref(sid)):
+        raise windows.WinError(windows.get_last_error())
+    try:
+        descriptor = pointer()
+        # Protect the DACL from parent inheritance, and carry access to children.
+        sddl = f"O:{sid.value}D:P(A;OICI;FA;;;{sid.value})"
+        convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+        if not convert(sddl, 1, ctypes.byref(descriptor), None):
+            raise windows.WinError(windows.get_last_error())
+    finally:
+        kernel.LocalFree(ctypes.cast(sid, pointer))
+    try:
+        yield descriptor
+    finally:
+        kernel.LocalFree(descriptor)
+
+
 def _create_windows_directory(
     parent_descriptor: int, directory: Path, prefix: str
 ) -> tuple[Path, int]:
     """Create and open a workspace atomically relative to a pinned parent."""
     import msvcrt
 
-    _, kernel, _ = _windows_api()
+    windows, kernel, _ = _windows_api()
     ntdll = _ntdll_api()
     parent_handle = msvcrt.get_osfhandle(parent_descriptor)  # type: ignore[attr-defined]
+    volume_info = kernel.GetVolumeInformationByHandleW
+    dword = ctypes.c_uint32
+    volume_info.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_wchar_p,
+        dword,
+        ctypes.POINTER(dword),
+        ctypes.POINTER(dword),
+        ctypes.POINTER(dword),
+        ctypes.c_wchar_p,
+        dword,
+    ]
+    volume_info.restype = ctypes.c_int
+    volume_flags = dword()
+    if not volume_info(
+        parent_handle, None, 0, None, None, ctypes.byref(volume_flags), None, 0
+    ):
+        raise windows.WinError(windows.get_last_error())
+    if not volume_flags.value & FILE_PERSISTENT_ACLS:
+        raise OSError("Windows workspace requires a filesystem with persistent ACLs")
     for _ in range(100):
         name = f"{prefix}{uuid.uuid4().hex}"
         buffer = ctypes.create_unicode_buffer(name)
@@ -417,19 +487,24 @@ def _create_windows_directory(
         )
         status_block = WindowsIoStatusBlock()
         handle = ctypes.c_void_p()
-        status = ntdll.NtCreateFile(
-            ctypes.byref(handle),
-            FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            ctypes.pointer(attributes),
-            ctypes.pointer(status_block),
-            None,
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_CREATE,
-            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-            None,
-            0,
-        )
+        with _windows_workspace_security() as security:
+            attributes.SecurityDescriptor = security
+            status = ntdll.NtCreateFile(
+                ctypes.byref(handle),
+                FILE_LIST_DIRECTORY
+                | FILE_TRAVERSE
+                | FILE_READ_ATTRIBUTES
+                | SYNCHRONIZE,
+                ctypes.pointer(attributes),
+                ctypes.pointer(status_block),
+                None,
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_CREATE,
+                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                None,
+                0,
+            )
         if (status & 0xFFFFFFFF) == STATUS_OBJECT_NAME_COLLISION:
             continue
         if status < 0:
@@ -439,8 +514,14 @@ def _create_windows_directory(
             descriptor = msvcrt.open_osfhandle(  # type: ignore[attr-defined]
                 handle.value, os.O_RDONLY | getattr(os, "O_BINARY", 0)
             )
-        except BaseException:
+        except BaseException as error:
             kernel.CloseHandle(handle)
+            try:
+                (directory / name).rmdir()
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_error:
+                error.add_note(f"Unable to remove Windows workspace: {cleanup_error}")
             raise
         return directory / name, descriptor
     raise OSError("Unable to create a unique Windows workspace")
@@ -461,7 +542,7 @@ def _open_directory(path: str | Path) -> int:
     return descriptor
 
 
-def _open_parent(path: Path) -> int:
+def _open_parent(path: Path, *, create: bool = True) -> int:
     """Open/create each directory without following untrusted symbolic links."""
     required = (os.open, os.mkdir, os.stat, os.rename, os.link, os.unlink, os.rmdir)
     if not all(function in os.supports_dir_fd for function in required) or not hasattr(
@@ -480,6 +561,8 @@ def _open_parent(path: Path) -> int:
             try:
                 child = os.open(component, flags, dir_fd=descriptor)
             except FileNotFoundError:
+                if not create:
+                    raise
                 try:
                     os.mkdir(component, dir_fd=descriptor)
                 except FileExistsError:
@@ -793,7 +876,7 @@ def _open_windows_directory_handle(path: Path) -> int:
     windows, kernel, _ = _windows_api()
     handle = kernel.CreateFileW(
         str(path),
-        FILE_READ_ATTRIBUTES,
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         None,
         OPEN_EXISTING,
@@ -832,12 +915,13 @@ def _mkdir_if_missing(path: Path) -> None:
 
 
 @contextlib.contextmanager
-def _windows_directory_pin(path: Path) -> Iterator[None]:
+def _windows_directory_pin(path: Path, *, create: bool = True) -> Iterator[None]:
     """Retain every Windows ancestor so pathname-based child tools stay pinned."""
     handles: list[int] = []
     try:
         for ancestor in reversed([path.absolute(), *path.absolute().parents]):
-            _mkdir_if_missing(ancestor)
+            if create:
+                _mkdir_if_missing(ancestor)
             handles.append(_open_windows_directory_handle(ancestor))
         yield
     finally:
