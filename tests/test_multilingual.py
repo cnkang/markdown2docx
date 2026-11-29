@@ -1439,6 +1439,20 @@ def test_pandoc_numbering_switches_are_verified(tmp_path, arguments, numbered):
     )
 
 
+def test_pandoc_negative_section_number_preserves_text_integrity(tmp_path):
+    source = tmp_path / "input.md"
+    source.write_text("# Heading\n\n## Subheading\n", encoding="utf-8")
+    output = tmp_path / "output.docx"
+    report = MarkdownToDocxConverter().convert_with_report(
+        source, output, extra_args=["--number-offset=-2"]
+    )
+    assert report.checks["text_integrity"] == "passed"
+    root = parts(output)["word/document.xml"]
+    assert root.xpath(
+        "//w:r[w:rPr/w:rStyle[@w:val='SectionNumber']]/w:t/text()", namespaces=NS
+    ) == ["-1", "-1.1"]
+
+
 @pytest.mark.parametrize(
     "disable",
     [
@@ -1469,7 +1483,7 @@ def test_duplicate_code_identifiers_preserve_both_code_blocks(tmp_path):
     ) == ["first", "second"]
 
 
-@pytest.mark.parametrize("text", ["real", "123"])
+@pytest.mark.parametrize("text", ["real", "123", "-123"])
 def test_user_section_number_style_survives_number_sections(tmp_path, text):
     source = tmp_path / "input.md"
     source.write_text(f'[{text}]{{custom-style="SectionNumber"}}\n', encoding="utf-8")

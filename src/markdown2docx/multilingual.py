@@ -353,7 +353,9 @@ def _generated_section_number(paragraph: Any, marker_prefix: str) -> str | None:
         name = style.get(W + "val", "")
         if name.startswith(marker_prefix):
             return None
-        if name == "SectionNumber" and regex.fullmatch(r"\d+(?:\.\d+)*", value):
+        if name == "SectionNumber" and regex.fullmatch(
+            r"[+-]?\d+(?:\.[+-]?\d+)*", value
+        ):
             return value
         return None
     return None
