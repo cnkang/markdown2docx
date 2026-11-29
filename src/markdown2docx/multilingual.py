@@ -546,13 +546,14 @@ class MultilingualDocument:
             if order is None or not table.caption:
                 continue
             caption = set(table.caption)
+            ordered_caption = [name for name in order if name in caption]
             order[:] = [name for name in order if name not in caption]
             same_story = set(order)
             following = next(
                 (name for name in names[table.end_index :] if name in same_story), None
             )
             index = order.index(following) if following is not None else len(order)
-            order[index:index] = table.caption
+            order[index:index] = ordered_caption
 
     def _context_key(self, lang: str | None, context: str) -> tuple[str, bool]:
         identity = (lang, context)

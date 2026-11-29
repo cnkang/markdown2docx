@@ -1866,6 +1866,49 @@ def test_table_caption_position_controls_expected_marker_order(tmp_path, positio
         assert cell < caption
 
 
+def test_outer_caption_preserves_reordered_nested_caption_markers():
+    from markdown2docx.multilingual import (
+        MultilingualDocument,
+        RunContext,
+        TableRunOrder,
+    )
+
+    document = MultilingualDocument(
+        {"meta": {}, "blocks": []},
+        FontResolver(),
+        lang="en",
+        table_caption_position="below",
+    )
+    order = [
+        "before",
+        "intro",
+        "inner-caption",
+        "inner-cell",
+        "tail",
+        "outer-cell",
+        "after",
+    ]
+    document.runs = {
+        name: RunContext(name, "sans", "en", False, "ltr", "Latin") for name in order
+    }
+    document._table_orders = [
+        TableRunOrder("document", ["inner-caption"], 4),
+        TableRunOrder("document", ["intro", "inner-caption", "inner-cell", "tail"], 6),
+    ]
+
+    document._apply_table_caption_order({"document": order})
+
+    assert order == [
+        "before",
+        "outer-cell",
+        "intro",
+        "inner-cell",
+        "inner-caption",
+        "tail",
+        "after",
+    ]
+
+
 @pytest.mark.parametrize("position", ["above", "below"])
 @pytest.mark.parametrize("move_break", [False, True])
 def test_table_cell_break_respects_caption_position(
