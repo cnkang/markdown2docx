@@ -1,6 +1,5 @@
 """Regression coverage for output namespace attacks and atomic publication."""
 
-import csv
 import ctypes
 import os
 import shutil
@@ -833,30 +832,84 @@ def test_windows_staged_output_does_not_require_listing_ancestors(tmp_path):
     ancestor = tmp_path / "not-listable"
     leaf = ancestor / "writable"
     leaf.mkdir(parents=True)
-    user = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True)
-    sid = "*" + next(csv.reader(user.splitlines()))[1]
+    sid = "*S-1-1-0"  # Everyone, scoped to this temporary directory.
     subprocess.run(["icacls", str(ancestor), "/deny", f"{sid}:(RD)"], check=True)
     try:
         windows, kernel, _ = output_module._windows_api()
-        handle = kernel.CreateFileW(
-            str(ancestor),
-            output_module.FILE_LIST_DIRECTORY,
-            output_module.FILE_SHARE_READ | output_module.FILE_SHARE_WRITE,
-            None,
-            output_module.OPEN_EXISTING,
-            output_module.FILE_FLAG_BACKUP_SEMANTICS,
-            None,
-        )
-        if handle != output_module.INVALID_HANDLE_VALUE:
-            kernel.CloseHandle(handle)
-            pytest.fail("Ancestor ACL still permits FILE_LIST_DIRECTORY")
-        assert windows.get_last_error() == 5
-        output = leaf / "report.docx"
-        with staged_docx_output(output) as stage:
-            stage.write_bytes(b"document")
-        assert output.read_bytes() == b"document"
+        with _windows_token_without_backup_privilege(windows, kernel):
+            handle = kernel.CreateFileW(
+                str(ancestor),
+                output_module.FILE_LIST_DIRECTORY,
+                output_module.FILE_SHARE_READ | output_module.FILE_SHARE_WRITE,
+                None,
+                output_module.OPEN_EXISTING,
+                output_module.FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+            if handle != output_module.INVALID_HANDLE_VALUE:
+                kernel.CloseHandle(handle)
+                pytest.fail("Ancestor ACL still permits FILE_LIST_DIRECTORY")
+            assert windows.get_last_error() == 5
+            output = leaf / "report.docx"
+            with staged_docx_output(output) as stage:
+                stage.write_bytes(b"document")
+            assert output.read_bytes() == b"document"
     finally:
         subprocess.run(["icacls", str(ancestor), "/remove:d", sid], check=True)
+
+
+@contextmanager
+def _windows_token_without_backup_privilege(windows, kernel):
+    """Require ACL checks even when the runner has filesystem backup privileges."""
+    advapi = windows.WinDLL("advapi32", use_last_error=True)
+    handle_type = ctypes.c_void_p
+    dword = ctypes.c_uint32
+    advapi.OpenProcessToken.argtypes = [handle_type, dword, ctypes.POINTER(handle_type)]
+    advapi.CreateRestrictedToken.argtypes = [
+        handle_type,
+        dword,
+        dword,
+        handle_type,
+        dword,
+        handle_type,
+        dword,
+        handle_type,
+        ctypes.POINTER(handle_type),
+    ]
+    advapi.ImpersonateLoggedOnUser.argtypes = [handle_type]
+    process_token = handle_type()
+    restricted_token = handle_type()
+    token_duplicate_and_query = 0xA
+    disable_max_privilege = 1
+    # GetCurrentProcess() is the pseudo-handle -1.
+    if not advapi.OpenProcessToken(
+        handle_type(-1), token_duplicate_and_query, ctypes.byref(process_token)
+    ):
+        raise windows.WinError(windows.get_last_error())
+    try:
+        if not advapi.CreateRestrictedToken(
+            process_token,
+            disable_max_privilege,
+            0,
+            None,
+            0,
+            None,
+            0,
+            None,
+            ctypes.byref(restricted_token),
+        ):
+            raise windows.WinError(windows.get_last_error())
+        if not advapi.ImpersonateLoggedOnUser(restricted_token):
+            raise windows.WinError(windows.get_last_error())
+        try:
+            yield
+        finally:
+            if not advapi.RevertToSelf():
+                raise windows.WinError(windows.get_last_error())
+    finally:
+        if restricted_token.value is not None:
+            kernel.CloseHandle(restricted_token)
+        kernel.CloseHandle(process_token)
 
 
 @windows_only
