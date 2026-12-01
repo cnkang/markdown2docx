@@ -25,7 +25,7 @@ dependencies = [
     "packaging>=26.4",  # For version comparison
     "pyyaml>=6.0.2",  # For YAML config file support
     "fonttools>=4.68.0",
-    "regex>=2026.11.15",
+    "regex>=2026.11.25",
     "filelock>=4.3.1",
     "langcodes>=3.5",
 ]
