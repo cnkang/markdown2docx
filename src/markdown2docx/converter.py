@@ -7,15 +7,17 @@ type safety, and configuration management.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
 import os
+import re
 
 # controlled argv, shell=False
 import subprocess  # nosec B404
-import tempfile
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Optional, Sequence, Union
@@ -33,6 +35,7 @@ except ImportError:
 from .archive import validate_archive
 from .config import MarkdownToDocxConfig
 from .exceptions import (
+    ConfigurationError,
     ConversionError,
     PandocError,
     PandocNotFoundError,
@@ -40,9 +43,14 @@ from .exceptions import (
 )
 from .fonts import FontResolver
 from .multilingual import MultilingualDocument, text_of
-from .output import staged_docx_output
+from .output import (
+    PinnedDirectory,
+    secure_temporary_directory,
+    staged_docx_output,
+)
 from .report import ConversionReport, render_preview
 from .resources import (
+    pinned_resource_root,
     stage_local_resources,
     validate_resources,
     validate_restricted_arguments,
@@ -52,6 +60,83 @@ from .templates import DocxTemplateManager
 
 # Configure logger
 logger = logging.getLogger(__name__)
+
+
+def _effective_table_caption_position(arguments: Sequence[str]) -> str:
+    """Return the last valid Pandoc table caption position, defaulting to above."""
+    position = "above"
+    for index, argument in enumerate(arguments):
+        value = None
+        if argument == "--table-caption-position" and index + 1 < len(arguments):
+            value = arguments[index + 1]
+        elif argument.startswith("--table-caption-position="):
+            value = argument.split("=", 1)[1]
+        if value in {"above", "below"}:
+            position = value
+    return position
+
+
+def _writer_flags(arguments: Sequence[str]) -> tuple[bool, bool]:
+    """Interpret the TOC and numbering switches in Pandoc command-line order."""
+    toc = number_sections = False
+    for argument in arguments:
+        name, separator, value = argument.partition("=")
+        enabled = not separator or value.lower() == "true"
+        if name in {"--toc", "--table-of-contents"}:
+            toc = enabled
+        elif name == "--number-sections":
+            number_sections = enabled
+        elif name == "--number-offset":
+            number_sections = True
+        elif argument.startswith("-N") and argument[2:].lower() in {
+            "",
+            "true",
+            "false",
+        }:
+            number_sections = argument[2:].lower() != "false"
+    return toc, number_sections
+
+
+def _validate_toc_metadata_arguments(arguments: Sequence[str]) -> None:
+    for index, argument in enumerate(arguments):
+        name, separator, value = argument.partition("=")
+        if name.startswith("--metadata-") and "--metadata-file".startswith(name):
+            raise ConversionError(
+                "",
+                "Set TOC metadata in the Markdown document instead of using --metadata-file",
+            )
+        if name == "--metadata" and separator:
+            metadata = value
+        elif argument == "--metadata":
+            metadata = arguments[index + 1] if index + 1 < len(arguments) else ""
+        elif short := re.fullmatch(r"-[sNpiC]*M(.*)", argument):
+            metadata = short[1] or (
+                arguments[index + 1] if index + 1 < len(arguments) else ""
+            )
+        else:
+            continue
+        key = metadata.split("=", 1)[0].split(":", 1)[0]
+        if key in {"toc", "toc-title"}:
+            raise ConversionError(
+                "", "Set toc and toc-title metadata in the Markdown document"
+            )
+
+
+@contextlib.contextmanager
+def _conversion_workspace(
+    input_path: Path, output_path: Path
+) -> Iterator[PinnedDirectory]:
+    """Normalize every workspace lifecycle OSError at the converter boundary."""
+    try:
+        with secure_temporary_directory(
+            prefix="md2docx-convert-",
+            directory=output_path.parent if os.name == "nt" else None,
+        ) as workspace:
+            yield workspace
+    except OSError as exc:
+        raise ConversionError(
+            str(input_path), f"Unable to manage conversion workspace: {exc}", exc
+        ) from exc
 
 
 class MarkdownToDocxConverter:
@@ -153,6 +238,64 @@ class MarkdownToDocxConverter:
         for warning in report.warnings:
             logger.warning("%s: %s", warning["code"], warning["message"])
         return Path(report.output_path)
+
+    def convert_untrusted(
+        self,
+        input_path: Union[str, Path],
+        output_path: Optional[Union[str, Path]] = None,
+        **kwargs: Any,
+    ) -> Path:
+        """Convert untrusted Markdown with the non-overridable safe resource policy."""
+        report = self.convert_untrusted_with_report(input_path, output_path, **kwargs)
+        for warning in report.warnings:
+            logger.warning("%s: %s", warning["code"], warning["message"])
+        return Path(report.output_path)
+
+    def convert_untrusted_with_report(
+        self,
+        input_path: Union[str, Path],
+        output_path: Optional[Union[str, Path]] = None,
+        *,
+        toc: Optional[bool] = None,
+        toc_depth: Optional[int] = None,
+        extra_args: Optional[Sequence[str]] = None,
+        validate_output: Optional[bool] = None,
+        lang: str | None = None,
+        direction: str | None = None,
+        offline: bool | None = None,
+        allow_unverified_fonts: bool | None = None,
+        resources_offline: bool | None = None,
+        restricted: bool | None = None,
+        render: bool = False,
+        preview_dir: str | Path | None = None,
+    ) -> ConversionReport:
+        """Convert with restricted resources and offline fonts, regardless of overrides."""
+        for name, value in (
+            ("offline", offline),
+            ("resources_offline", resources_offline),
+            ("restricted", restricted),
+        ):
+            if value is False:
+                raise ConfigurationError(
+                    f"untrusted.{name}",
+                    f"Untrusted conversion does not accept {name}=False",
+                )
+        return self.convert_with_report(
+            input_path,
+            output_path,
+            toc=toc,
+            toc_depth=toc_depth,
+            extra_args=extra_args,
+            validate_output=validate_output,
+            lang=lang,
+            direction=direction,
+            offline=True,
+            allow_unverified_fonts=allow_unverified_fonts,
+            resources_offline=True,
+            restricted=True,
+            render=render,
+            preview_dir=preview_dir,
+        )
 
     def convert_with_report(
         self,
@@ -257,77 +400,113 @@ class MarkdownToDocxConverter:
             ) from exc
         timings["parse"] = perf_counter() - started
         annotated_start = perf_counter()
-        validate_resources(
-            ast,
-            input_path.absolute().parent,
-            offline=resource_offline,
-            restricted=restricted_mode,
-        )
-        metadata = ast.get("meta", {})
+        resource_root = input_path.absolute().parent
+        with contextlib.ExitStack() as conversion:
+            with contextlib.ExitStack() as resources:
+                resource_descriptor = None
+                resource_pinned = False
 
-        def meta_string(key: str) -> str | None:
-            value = metadata.get(key)
-            if not value:
-                return None
-            if value["t"] == "MetaString":
-                return str(value["c"])
-            return text_of(value) or None
+                def pin_root() -> int | None:
+                    nonlocal resource_descriptor, resource_pinned
+                    if not resource_pinned:
+                        resource_descriptor = resources.enter_context(
+                            pinned_resource_root(resource_root)
+                        )
+                        resource_pinned = True
+                    return resource_descriptor
 
-        options = self.config.international
-        document_lang = (
-            lang if lang is not None else (meta_string("lang") or options.lang)
-        )
-        document_dir = (
-            direction
-            if direction is not None
-            else (meta_string("dir") or options.direction)
-        )
-        resolver = FontResolver(
-            offline=options.offline if offline is None else offline,
-            cache=Path(options.font_cache) if options.font_cache else None,
-        )
-        allow = (
-            options.allow_unverified_fonts
-            if allow_unverified_fonts is None
-            else allow_unverified_fonts
-        )
-        for family in {
-            self.config.template.body_font,
-            self.config.template.heading_font,
-            self.config.template.code_font,
-        }:
-            # Default code fonts are acquired only when needed by content.
-            if family != "Noto Sans Mono":
-                resolver.audit_family(family, allow_unverified=allow)
-        for role, family, default in (
-            ("sans", self.config.template.body_font, "Noto Sans"),
-            ("heading", self.config.template.heading_font, "Noto Sans"),
-            ("mono", self.config.template.code_font, "Noto Sans Mono"),
-        ):
-            if family != default:
-                resolver.aliases[role] = resolver.audit_family(
-                    family, allow_unverified=allow
+                validate_resources(
+                    ast,
+                    resource_root,
+                    offline=resource_offline,
+                    restricted=restricted_mode,
+                    pin_root=pin_root,
                 )
-        document = MultilingualDocument(
-            ast, resolver, lang=document_lang, base_direction=document_dir
-        )
-        document.code_size_pt = self.config.template.code_size_pt
-        document.limits = self.config.limits
-        annotated = document.annotate(toc=toc)
-        timings["annotate_fonts"] = perf_counter() - annotated_start
-        with tempfile.TemporaryDirectory(prefix="md2docx-convert-") as temporary:
-            root = Path(temporary)
-            if restricted_mode:
-                stage_local_resources(
-                    annotated,
-                    input_path.absolute().parent,
-                    root,
-                    max_bytes=self.config.limits.input_bytes,
+                metadata = ast.get("meta", {})
+
+                def meta_string(key: str) -> str | None:
+                    value = metadata.get(key)
+                    if not value:
+                        return None
+                    if value["t"] == "MetaString":
+                        return str(value["c"])
+                    return text_of(value) or None
+
+                options = self.config.international
+                document_lang = (
+                    lang if lang is not None else (meta_string("lang") or options.lang)
                 )
+                document_dir = (
+                    direction
+                    if direction is not None
+                    else (meta_string("dir") or options.direction)
+                )
+                resolver = FontResolver(
+                    offline=options.offline if offline is None else offline,
+                    cache=Path(options.font_cache) if options.font_cache else None,
+                )
+                allow = (
+                    options.allow_unverified_fonts
+                    if allow_unverified_fonts is None
+                    else allow_unverified_fonts
+                )
+                for family in {
+                    self.config.template.body_font,
+                    self.config.template.heading_font,
+                    self.config.template.code_font,
+                }:
+                    # Default code fonts are acquired only when needed by content.
+                    if family != "Noto Sans Mono":
+                        resolver.audit_family(family, allow_unverified=allow)
+                for role, family, default in (
+                    ("sans", self.config.template.body_font, "Noto Sans"),
+                    ("heading", self.config.template.heading_font, "Noto Sans"),
+                    ("mono", self.config.template.code_font, "Noto Sans Mono"),
+                ):
+                    if family != default:
+                        resolver.aliases[role] = resolver.audit_family(
+                            family, allow_unverified=allow
+                        )
+                toc_metadata = metadata.get("toc")
+                writer_toc, number_sections = _writer_flags(args)
+                effective_toc = writer_toc or (
+                    isinstance(toc_metadata, dict)
+                    and (
+                        toc_metadata.get("c") is True
+                        if toc_metadata.get("t") == "MetaBool"
+                        else bool(meta_string("toc"))
+                    )
+                )
+                document = MultilingualDocument(
+                    ast,
+                    resolver,
+                    lang=document_lang,
+                    base_direction=document_dir,
+                    number_sections=number_sections,
+                    table_caption_position=_effective_table_caption_position(args),
+                )
+                document.code_size_pt = self.config.template.code_size_pt
+                document.limits = self.config.limits
+                annotated = document.annotate(toc=effective_toc)
+                timings["annotate_fonts"] = perf_counter() - annotated_start
+                workspace = conversion.enter_context(
+                    _conversion_workspace(input_path, output_path)
+                )
+                root = workspace.path
+                if restricted_mode:
+                    stage_local_resources(
+                        annotated,
+                        resource_root,
+                        root,
+                        max_bytes=self.config.limits.input_bytes,
+                        workspace=workspace,
+                        root_descriptor=resource_descriptor,
+                    )
             ast_path = root / "input.json"
-            ast_path.write_text(
-                json.dumps(annotated, ensure_ascii=False), encoding="utf-8"
+            workspace.write_bytes(
+                "input.json", json.dumps(annotated, ensure_ascii=False).encode("utf-8")
             )
+            workspace.assert_pinned()
             # JSON input is the annotated AST, not a second Markdown parse.
             args[args.index("-f") + 1] = "json"
             args.extend(
@@ -341,12 +520,20 @@ class MarkdownToDocxConverter:
                     root / "reference.docx",
                     self.config.template,
                     timeout=self.config.pandoc.timeout_seconds,
+                    workspace=workspace,
                 )
                 args.extend(["--reference-doc", str(reference)])
             try:
+
+                def validate_identity(entry: os.stat_result) -> None:
+                    self._validate_output_identity(output_path, str(input_path), entry)
+
                 with staged_docx_output(
-                    output_path, overwrite=self.config.conversion.overwrite_existing
+                    output_path,
+                    overwrite=self.config.conversion.overwrite_existing,
+                    validate_identity=validate_identity,
                 ) as stage:
+                    workspace.assert_pinned()
                     try:
                         write_start = perf_counter()
                         write_docx(
@@ -485,6 +672,25 @@ class MarkdownToDocxConverter:
         except (OSError, zipfile.BadZipFile, KeyError, etree.XMLSyntaxError) as exc:
             raise TemplateError(str(path), f"Invalid DOCX template: {exc}") from exc
 
+    @staticmethod
+    def _same_file(first: Path, second: Path, input_file: str) -> bool:
+        """Conservatively identify existing paths that refer to the same file."""
+        try:
+            try:
+                return os.path.samefile(first, second)
+            except FileNotFoundError:
+                return os.path.samestat(
+                    os.stat(os.path.realpath(first)), os.stat(os.path.realpath(second))
+                )
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise ConversionError(
+                input_file,
+                f"Unable to compare output path identity: {exc}",
+                exc,
+            ) from exc
+
     def _validate_output_path(self, output_path: Path, input_file: str) -> None:
         """Validate output path safety constraints before writing files."""
         if output_path.suffix.lower() != ".docx":
@@ -498,6 +704,30 @@ class MarkdownToDocxConverter:
                 input_file,
                 f"Refusing to write through symlink output path: {output_path}",
             )
+
+        self._validate_output_identity(output_path, input_file)
+
+    def _validate_output_identity(
+        self, output_path: Path, input_file: str, entry: os.stat_result | None = None
+    ) -> None:
+        def matches(path: Path) -> bool:
+            if entry is None:
+                return self._same_file(output_path, path, input_file)
+            return os.path.samestat(entry, path.stat())
+
+        if matches(Path(input_file)):
+            raise ConversionError(
+                input_file,
+                f"Input and output paths must be different: {output_path}",
+            )
+
+        if self.reference_doc is not None:
+            reference_path = Path(self.reference_doc)
+            if matches(reference_path):
+                raise ConversionError(
+                    input_file,
+                    f"Output path must be different from the reference template: {output_path}",
+                )
 
     def _build_pandoc_args(
         self, *, toc: bool, toc_depth: int, extra_args: Optional[Sequence[str]]
@@ -530,6 +760,7 @@ class MarkdownToDocxConverter:
 
         # Add any extra arguments provided by caller
         if extra_args:
+            _validate_toc_metadata_arguments(extra_args)
             reserved = {
                 "-f",
                 "--from",
