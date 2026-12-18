@@ -59,7 +59,7 @@ docs = [
 test = [
     "pytest>=9.2.0",
     "pytest-cov>=6.2.1",
-    "pytest-xdist>=3.5.0",
+    "pytest-xdist>=3.9.0",
 ]
 
 [build-system]
