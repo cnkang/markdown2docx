@@ -47,7 +47,7 @@ dev = [
     "ruff>=0.17.7",
     "hypothesis>=6.173.3",
     "jsonschema>=4.26.0",
-    "types-jsonschema>=4.26.0.20261006",
+    "types-jsonschema>=4.26.0.20261220",
     "bandit>=1.9.4",
     "pre-commit-hooks>=6.0.0",
 ]
